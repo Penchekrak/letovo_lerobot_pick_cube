@@ -1,5 +1,4 @@
 import enum
-import time
 from pathlib import Path
 
 import cv2
@@ -8,7 +7,7 @@ import numpy as np
 from camera_feed import (
     FisheyeUndistorter,
     load_calibration,
-    detect_aruco_01,
+    detect_aruco_markers,
     estimate_aruco_poses,
     ARUCO_MARKER_SIDE_M,
 )
@@ -48,8 +47,9 @@ def find_marker_pose(
     undistorter: FisheyeUndistorter,
     target_id: int,
 ) -> tuple[np.ndarray, np.ndarray] | None:
+    """Undistort frame and return (rvec, tvec) for target_id, or None if not found."""
     undistorted = undistorter.undistort(frame)
-    corners, ids = detect_aruco_01(undistorted, target_ids={target_id})
+    corners, ids = detect_aruco_markers(undistorted, target_ids={target_id})
     if len(corners) == 0:
         return None
     K_rect = undistorter.rectified_camera_matrix
@@ -61,6 +61,7 @@ def find_marker_pose(
 
 
 def rotation_z(angle_rad: float) -> np.ndarray:
+    """3x3 rotation matrix around Z axis."""
     c, s = np.cos(angle_rad), np.sin(angle_rad)
     return np.array([
         [c, -s, 0],
@@ -74,10 +75,21 @@ def camera_point_to_robot_frame(
     R_cam_marker: np.ndarray,
     t_cam_marker: np.ndarray,
 ) -> np.ndarray:
+    """Transform a 3D point from camera frame to robot base frame via the base marker."""
     p_in_marker = R_cam_marker.T @ (p_camera - t_cam_marker)
     p_in_marker[1] *= MARKER_Y_SIGN
     R_yaw = rotation_z(MARKER_YAW_OFFSET)
     return BASE_MARKER_OFFSET + R_yaw @ p_in_marker
+
+
+def object_xy_angle_in_robot_frame(
+    R_obj_cam: np.ndarray,
+    R_base_cam: np.ndarray,
+) -> float:
+    """Compute object yaw in robot XY plane from camera-frame rotation matrices."""
+    R_rel = R_base_cam.T @ R_obj_cam
+    angle = np.arctan2(R_rel[1, 0], R_rel[0, 0])
+    return MARKER_Y_SIGN * angle + MARKER_YAW_OFFSET
 
 
 def annotate_and_show(
@@ -86,8 +98,9 @@ def annotate_and_show(
     state: State,
     target_id: int | None = None,
 ) -> bool:
+    """Undistort, detect markers, draw overlays, and display. Returns True if user pressed 'q'."""
     undistorted = undistorter.undistort(frame)
-    corners, ids = detect_aruco_01(undistorted)
+    corners, ids = detect_aruco_markers(undistorted)
     if len(corners) > 0:
         cv2.aruco.drawDetectedMarkers(undistorted, corners, ids)
         K_rect = undistorter.rectified_camera_matrix
@@ -104,6 +117,24 @@ def annotate_and_show(
     cv2.putText(undistorted, label, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
     cv2.imshow("main", undistorted)
     return (cv2.waitKey(1) & 0xFF) == ord("q")
+
+
+def scan_for_marker(
+    cap: cv2.VideoCapture,
+    undistorter: FisheyeUndistorter,
+    state: State,
+    target_id: int,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Read frames in a loop until target_id is detected. Returns (rvec, tvec) or None on quit."""
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            raise RuntimeError("Camera read failed")
+        if annotate_and_show(frame, undistorter, state, target_id):
+            return None
+        result = find_marker_pose(frame, undistorter, target_id)
+        if result is not None:
+            return result
 
 
 def main():
@@ -133,6 +164,7 @@ def main():
     R_base: np.ndarray | None = None
     t_base: np.ndarray | None = None
     object_pos_robot: np.ndarray | None = None
+    object_xy_angle_rad: float = 0.0
 
     with SlowRobot(robot_config) as robot:
         initial_pose = robot.get_current_position_degrees()
@@ -144,22 +176,17 @@ def main():
                 print(f"\n[{state.value}] Moving to HOME pose...")
                 robot.set_goal_position_degrees(HOME_POSE)
                 print(f"[{state.value}] At HOME. Scanning for base marker (id={BASE_MARKER_ID})...")
-                while True:
-                    ok, frame = cap.read()
-                    if not ok:
-                        raise RuntimeError("Camera read failed")
-                    if annotate_and_show(frame, undistorter, state, BASE_MARKER_ID):
-                        cap.release()
-                        cv2.destroyAllWindows()
-                        return
-                    result = find_marker_pose(frame, undistorter, BASE_MARKER_ID)
-                    if result is not None:
-                        rvec, tvec = result
-                        R_base, _ = cv2.Rodrigues(rvec)
-                        t_base = tvec.flatten()
-                        print(f"  Base marker detected! tvec={t_base.round(4)}")
-                        state = State.BASE_FOUND
-                        break
+
+                result = scan_for_marker(cap, undistorter, state, BASE_MARKER_ID)
+                if result is None:
+                    cap.release()
+                    cv2.destroyAllWindows()
+                    return
+                rvec, tvec = result
+                R_base, _ = cv2.Rodrigues(rvec)
+                t_base = tvec.flatten()
+                print(f"  Base marker detected! tvec={t_base.round(4)}")
+                state = State.BASE_FOUND
 
             elif state == State.BASE_FOUND:
                 print(f"\n[{state.value}] Camera-to-marker transform stored.")
@@ -174,35 +201,37 @@ def main():
 
             elif state == State.LOOKING_FOR_OBJECT:
                 print(f"[{state.value}] Scanning for object marker (id={OBJECT_MARKER_ID})...")
-                while True:
-                    ok, frame = cap.read()
-                    if not ok:
-                        raise RuntimeError("Camera read failed")
-                    if annotate_and_show(frame, undistorter, state, OBJECT_MARKER_ID):
-                        cap.release()
-                        cv2.destroyAllWindows()
-                        return
-                    result = find_marker_pose(frame, undistorter, OBJECT_MARKER_ID)
-                    if result is not None:
-                        _, tvec_obj = result
-                        t_obj_cam = tvec_obj.flatten()
-                        object_pos_robot = camera_point_to_robot_frame(
-                            t_obj_cam, R_base, t_base,
-                        )
-                        print(f"  Object marker detected! tvec_cam={t_obj_cam.round(4)}")
-                        print(f"  Object in robot frame: {object_pos_robot.round(4)}")
-                        state = State.MOVING_ABOVE
-                        break
+
+                result = scan_for_marker(cap, undistorter, state, OBJECT_MARKER_ID)
+                if result is None:
+                    cap.release()
+                    cv2.destroyAllWindows()
+                    return
+                rvec_obj, tvec_obj = result
+                t_obj_cam = tvec_obj.flatten()
+                R_obj_cam, _ = cv2.Rodrigues(rvec_obj)
+                object_pos_robot = camera_point_to_robot_frame(
+                    t_obj_cam, R_base, t_base,
+                )
+                object_xy_angle_rad = object_xy_angle_in_robot_frame(
+                    R_obj_cam, R_base,
+                )
+                print(f"  Object marker detected! tvec_cam={t_obj_cam.round(4)}")
+                print(f"  Object in robot frame: {object_pos_robot.round(4)}")
+                print(f"  Object XY angle: {np.degrees(object_xy_angle_rad):.1f} deg")
+                state = State.MOVING_ABOVE
 
             elif state == State.MOVING_ABOVE:
                 target_x = object_pos_robot[0]
                 target_y = object_pos_robot[1]
                 target_z = HOVER_HEIGHT_M
 
+                xy_angle_deg = np.degrees(object_xy_angle_rad)
                 print(f"\n[{state.value}] Object in robot frame: {object_pos_robot.round(4)}")
-                print(f"  IK target: x={target_x:.4f}, y={target_y:.4f}, z={target_z:.4f}")
+                print(f"  IK target: x={target_x:.4f}, y={target_y:.4f}, z={target_z:.4f}, xy_angle={xy_angle_deg:.1f}")
                 joint_angles = inverse_kinematics_downward_gripper(
-                    target_x, target_y, target_z, gripper_deg=GRIPPER_OPEN,
+                    target_x, target_y, target_z,
+                    xy_angle_deg=xy_angle_deg, gripper_deg=GRIPPER_OPEN,
                 )
                 print(f"  IK solution (deg): {joint_angles.round(1)}")
 

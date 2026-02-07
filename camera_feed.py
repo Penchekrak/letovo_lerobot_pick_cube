@@ -1,5 +1,6 @@
 import argparse
 import json
+from functools import lru_cache
 from pathlib import Path
 
 import cv2
@@ -14,6 +15,7 @@ ARUCO_MARKER_SIDE_M = 0.03
 
 
 def load_calibration(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
+    """Load fisheye camera intrinsic K and distortion D from a JSON file."""
     with open(path) as f:
         data = json.load(f)
     K = np.array(data["intrinsic"], dtype=np.float64)
@@ -24,6 +26,8 @@ def load_calibration(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
 
 
 class FisheyeUndistorter:
+    """Lazily computes a rectified camera matrix and undistorts fisheye frames."""
+
     def __init__(
         self,
         intrinsic: np.ndarray,
@@ -52,6 +56,7 @@ class FisheyeUndistorter:
         return self._new_K
 
     def undistort(self, frame: np.ndarray) -> np.ndarray:
+        """Remove fisheye distortion. Recomputes the rectified matrix if frame size changed."""
         h, w = frame.shape[:2]
         if (w, h) != self.image_size:
             self.image_size = (w, h)
@@ -66,22 +71,15 @@ class FisheyeUndistorter:
         return self._ensure_new_K()
 
 
-_MARKER_OBJ_POINTS: np.ndarray | None = None
-_MARKER_OBJ_SIDE: float | None = None
-
-
+@lru_cache(maxsize=4)
 def _get_marker_obj_points(side: float) -> np.ndarray:
-    global _MARKER_OBJ_POINTS, _MARKER_OBJ_SIDE
-    if _MARKER_OBJ_POINTS is None or _MARKER_OBJ_SIDE != side:
-        half = side / 2.0
-        _MARKER_OBJ_POINTS = np.array([
-            [-half,  half, 0],
-            [ half,  half, 0],
-            [ half, -half, 0],
-            [-half, -half, 0],
-        ], dtype=np.float64)
-        _MARKER_OBJ_SIDE = side
-    return _MARKER_OBJ_POINTS
+    half = side / 2.0
+    return np.array([
+        [-half,  half, 0],
+        [ half,  half, 0],
+        [ half, -half, 0],
+        [-half, -half, 0],
+    ], dtype=np.float64)
 
 
 def estimate_aruco_poses(
@@ -90,6 +88,7 @@ def estimate_aruco_poses(
     marker_side_m: float = ARUCO_MARKER_SIDE_M,
     dist_coeffs: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Run solvePnP on each detected marker and return (rvecs, tvecs) arrays."""
     if dist_coeffs is None:
         dist_coeffs = np.zeros((4, 1), dtype=np.float64)
     obj_points = _get_marker_obj_points(marker_side_m)
@@ -103,11 +102,12 @@ def estimate_aruco_poses(
     return np.array(rvecs), np.array(tvecs)
 
 
-def detect_aruco_01(
+def detect_aruco_markers(
     frame: np.ndarray,
     detector: cv2.aruco.ArucoDetector = ARUCO_DETECTOR,
     target_ids: set[int] | None = None,
 ) -> tuple[list[np.ndarray], np.ndarray]:
+    """Detect ArUco markers and return only those whose IDs are in target_ids."""
     target_ids = target_ids or TARGET_ARUCO_IDS
     gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     corners_list, ids_list, _ = detector.detectMarkers(gray)
@@ -132,39 +132,42 @@ def run_feed_demo(
     calibration_path: str | Path,
     show_side_by_side: bool = True,
 ) -> None:
+    """Open camera, undistort frames, detect/annotate ArUco markers, and display live."""
     K, D = load_calibration(calibration_path)
-    cap = cv2.VideoCapture(int(source) if isinstance(source, str) and source.isdigit() else source)
-    ok, frame = cap.read()
-    if not ok:
-        raise RuntimeError("Failed to read from video source")
-    h, w = frame.shape[:2]
-    undistorter = FisheyeUndistorter(K, D, (w, h))
-
-    while True:
+    cap = cv2.VideoCapture(source)
+    try:
         ok, frame = cap.read()
         if not ok:
-            break
-        undistorted = undistorter.undistort(frame)
-        corners, ids = detect_aruco_01(undistorted)
-        if len(corners) > 0:
-            cv2.aruco.drawDetectedMarkers(undistorted, corners, ids)
-            K_rect = undistorter.rectified_camera_matrix
-            rvecs, tvecs = estimate_aruco_poses(
-                corners, K_rect, ARUCO_MARKER_SIDE_M, dist_coeffs=np.zeros((4, 1))
-            )
-            for rvec, tvec in zip(rvecs, tvecs):
-                cv2.drawFrameAxes(
-                    undistorted, K_rect, np.zeros((4, 1)), rvec, tvec, ARUCO_MARKER_SIDE_M
+            raise RuntimeError("Failed to read from video source")
+        h, w = frame.shape[:2]
+        undistorter = FisheyeUndistorter(K, D, (w, h))
+
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            undistorted = undistorter.undistort(frame)
+            corners, ids = detect_aruco_markers(undistorted)
+            if len(corners) > 0:
+                cv2.aruco.drawDetectedMarkers(undistorted, corners, ids)
+                K_rect = undistorter.rectified_camera_matrix
+                rvecs, tvecs = estimate_aruco_poses(
+                    corners, K_rect, ARUCO_MARKER_SIDE_M, dist_coeffs=np.zeros((4, 1))
                 )
-        if show_side_by_side:
-            display = np.vstack((frame, undistorted))
-        else:
-            display = undistorted
-        cv2.imshow("camera_feed", display)
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            break
-    cap.release()
-    cv2.destroyAllWindows()
+                for rvec, tvec in zip(rvecs, tvecs):
+                    cv2.drawFrameAxes(
+                        undistorted, K_rect, np.zeros((4, 1)), rvec, tvec, ARUCO_MARKER_SIDE_M
+                    )
+            if show_side_by_side:
+                display = np.vstack((frame, undistorted))
+            else:
+                display = undistorted
+            cv2.imshow("camera_feed", display)
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                break
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":

@@ -12,8 +12,17 @@ D_MAX = L1 + L2
 
 
 def inverse_kinematics_downward_gripper(
-    x: float, y: float, z: float, gripper_deg: float = 50.0
+    x: float, y: float, z: float, xy_angle_deg: float = 0.0, gripper_deg: float = 50.0,
 ) -> np.ndarray:
+    """Solve IK for a 5-DOF arm with the gripper pointing straight down.
+
+    Computes j1..j4 so the wrist reaches (x, y, z) with a vertical gripper,
+    then sets j5 (wrist roll) to achieve the desired world-frame yaw:
+        j5 = xy_angle_deg - j1
+    so that j1 + j5 equals the requested orientation.
+
+    Returns [j1, j2, j3, j4, j5, gripper] in degrees.
+    """
     bx, by, bz = BASE_OFFSET
 
     j1_rad = np.arctan2(y - by, x - bx)
@@ -40,7 +49,7 @@ def inverse_kinematics_downward_gripper(
     phi_forearm = theta2 - theta3
     j4_deg = np.degrees(-np.pi / 2 - phi_forearm)
 
-    j5_deg = 0.0
     j1_deg = np.degrees(j1_rad)
+    j5_deg = xy_angle_deg - j1_deg
 
     return np.array([j1_deg, j2_deg, j3_deg, j4_deg, j5_deg, gripper_deg])
